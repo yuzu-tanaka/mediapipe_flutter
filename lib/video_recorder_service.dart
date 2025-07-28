@@ -49,13 +49,13 @@ class VideoRecorderService {
     }
   }
 
-  /// 録画シーケンスを開始する（30秒待機 -> 10秒録画）
+  /// 録画シーケンスを開始する（30秒待機 -> 30秒録画）
   Future<void> startRecordingSequence() async {
     if (state.value != RecordingState.idle) return;
 
     // 1. 待機状態に移行
     state.value = RecordingState.waiting;
-    countdown.value = 30; // カウントダウンの初期値を設定
+    countdown.value = 30; // 待機カウントダウンの初期値を設定
 
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       countdown.value--;
@@ -84,11 +84,20 @@ class VideoRecorderService {
         state.value = RecordingState.recording;
         _playSound('sounds/start.mp3'); // 録画開始音
 
-        // 3. 10秒後に録画を停止
-        _recordTimer = Timer(const Duration(seconds: 10), stopRecording);
+        // 録画中のカウントダウンを開始
+        countdown.value = 30; // 録画時間の初期値を設定
+        _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+          countdown.value--;
+          if (countdown.value <= 0) {
+            timer.cancel();
+          }
+        });
+
+        // 3. 30秒後に録画を停止
+        _recordTimer = Timer(const Duration(seconds: 30), stopRecording);
       } catch (e) {
         print("Error starting video recording: $e");
-        _resetState();
+        reset();
         onRecordingComplete(null); // エラー時はnullを渡す
       }
     });
@@ -127,13 +136,14 @@ class VideoRecorderService {
     } catch (e) {
       print("Error stopping or saving video: $e");
     } finally {
-      _resetState();
+      // ★★★ 修正点: 完了通知を先に送り、その後に状態をリセットする ★★★
       onRecordingComplete(savedPath); // 録画完了を通知（成功時はパス、失敗時はnull）
+      reset();
     }
   }
 
   /// 状態をリセットする
-  void _resetState() {
+  void reset() {
     _waitTimer?.cancel();
     _recordTimer?.cancel();
     _countdownTimer?.cancel();
@@ -143,7 +153,7 @@ class VideoRecorderService {
 
   /// サービスを破棄する（メモリリーク防止）
   void dispose() {
-    _resetState();
+    reset();
     _audioPlayer.dispose(); // AudioPlayerを破棄
     state.dispose();
     countdown.dispose();

@@ -1,16 +1,27 @@
 import 'dart:async';
+import 'dart:io'; // For File
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:video_player/video_player.dart'; // For video confirmation
 
 import 'image_converter.dart';
-import 'pose_analysis_screen.dart'; // 追加
+import 'pose_analysis_screen.dart';
 import 'pose_painter.dart';
 import 'pose_smoother.dart';
 import 'video_recorder_service.dart';
+
+// 画面の状態を管理するためのenum
+enum ScreenState {
+  initializing,
+  livePreview,
+  countdownToRecord,
+  recording,
+  recordCompleted,
+}
 
 class PoseDetectionScreen extends StatefulWidget {
   const PoseDetectionScreen({Key? key}) : super(key: key);
@@ -20,11 +31,13 @@ class PoseDetectionScreen extends StatefulWidget {
 }
 
 class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
+  // 全体の状態管理
+  ScreenState _screenState = ScreenState.initializing;
+
   // カメラ関連
   CameraController? _cameraController;
   List<CameraDescription> _cameras = [];
   int _cameraIndex = 0;
-  bool _isCameraInitialized = false;
   bool _isProcessing = false;
   Size? _imageSize;
 
@@ -33,9 +46,10 @@ class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
   late PoseSmoother _poseSmoother;
   List<Pose> _poses = [];
 
-  // 録画サービス
+  // 録画サービスと録画データ
   late VideoRecorderService _videoRecorderService;
-  RecordingState _recordingState = RecordingState.idle;
+  String? _recordedVideoPath;
+  VideoPlayerController? _videoPlayerController;
 
   @override
   void initState() {
@@ -46,8 +60,10 @@ class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
   @override
   void dispose() {
     _cameraController?.dispose();
-    _poseDetector.close();
+    _videoPlayerController?.dispose();
+    _videoRecorderService.state.removeListener(_onRecordingStateChanged);
     _videoRecorderService.dispose();
+    _poseDetector.close();
     super.dispose();
   }
 
@@ -62,13 +78,18 @@ class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
         _poseDetector = PoseDetector(options: PoseDetectorOptions());
         _poseSmoother = PoseSmoother();
         await _initializeCamera();
+      } else {
+        if (mounted) setState(() => _screenState = ScreenState.livePreview);
       }
+    } else {
+      if (mounted) setState(() => _screenState = ScreenState.livePreview);
     }
   }
 
   Future<bool> _requestPermissions() async {
     final cameraStatus = await Permission.camera.request();
     final microphoneStatus = await Permission.microphone.request();
+    await Permission.storage.request();
     return cameraStatus.isGranted && microphoneStatus.isGranted;
   }
 
@@ -89,41 +110,54 @@ class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
 
       _videoRecorderService = VideoRecorderService(
         _cameraController!,
-        onRecordingStart: () {
+        onRecordingStart: () {},
+        onRecordingComplete: (videoPath) async {
+          // ★★★ 修正点: プレビューを一時停止して警告を防ぐ ★★★
+          await _cameraController?.pausePreview();
+
           if (mounted) {
-            setState(() {
-              _recordingState = RecordingState.recording;
-            });
-          }
-        },
-        onRecordingComplete: (videoPath) {
-          if (mounted) {
-            setState(() {
-              _recordingState = RecordingState.idle;
-            });
             if (videoPath != null) {
-              print("録画完了！ビデオパス: $videoPath");
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => PoseAnalysisScreen(videoPath: videoPath),
-                ),
-              );
+              setState(() {
+                _recordedVideoPath = videoPath;
+                _screenState = ScreenState.recordCompleted;
+                _initializeVideoPlayer();
+              });
+            } else {
+              _resetToPreview();
             }
-            // 録画が完了したら、再度リアルタイムプレビューを開始する
-            _cameraController?.startImageStream(_processCameraImage);
           }
         },
       );
 
-      // リアルタイムプレビューを開始
+      _videoRecorderService.state.addListener(_onRecordingStateChanged);
       await _cameraController!.startImageStream(_processCameraImage);
-
       setState(() {
-        _isCameraInitialized = true;
+        _screenState = ScreenState.livePreview;
       });
     } catch (e) {
       print("Error initializing camera: $e");
+    }
+  }
+
+  void _onRecordingStateChanged() {
+    if (!mounted || _screenState == ScreenState.recordCompleted) {
+      return;
+    }
+    final newState = _videoRecorderService.state.value;
+    switch (newState) {
+      case RecordingState.waiting:
+        setState(() => _screenState = ScreenState.countdownToRecord);
+        break;
+      case RecordingState.recording:
+        setState(() => _screenState = ScreenState.recording);
+        break;
+      case RecordingState.idle:
+        if (_screenState == ScreenState.countdownToRecord || _screenState == ScreenState.recording) {
+           if (_recordedVideoPath == null) {
+             _resetToPreview();
+           }
+        }
+        break;
     }
   }
 
@@ -162,72 +196,117 @@ class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
   }
 
   Future<void> _startRecordingSequence() async {
-    if (_recordingState != RecordingState.idle) return;
+    if (_screenState != ScreenState.livePreview) return;
 
-    // リアルタイムプレビューを停止
     await _cameraController?.stopImageStream();
-
     setState(() {
-      _recordingState = RecordingState.waiting;
-      _poses = []; // ポーズの描画をクリア
+      _poses = [];
     });
-
     _videoRecorderService.startRecordingSequence();
   }
 
   void _switchCamera() {
-    if (_cameras.length > 1 && _recordingState == RecordingState.idle) {
-      _cameraIndex = (_cameraIndex + 1) % _cameras.length;
-      _initializeCamera();
+    if (_cameras.length > 1 && _screenState == ScreenState.livePreview) {
+      _cameraController?.dispose().then((_) {
+        _initializeCamera();
+      });
+    }
+  }
+
+  Future<void> _resetToPreview() async {
+    await _videoPlayerController?.dispose();
+    _videoPlayerController = null;
+    _videoRecorderService.reset();
+
+    if (mounted) {
+      setState(() {
+        _recordedVideoPath = null;
+        _screenState = ScreenState.livePreview;
+        _poses = [];
+      });
+    }
+
+    if (_cameraController != null) {
+      // ★★★ 修正点: プレビューを再開 ★★★
+      await _cameraController!.resumePreview();
+      if (!_cameraController!.value.isStreamingImages) {
+        await _cameraController!.startImageStream(_processCameraImage);
+      }
+    }
+  }
+
+  Future<void> _initializeVideoPlayer() async {
+    if (_recordedVideoPath == null) return;
+    _videoPlayerController = VideoPlayerController.file(File(_recordedVideoPath!));
+    try {
+      await _videoPlayerController!.initialize();
+      await _videoPlayerController!.setLooping(true);
+      if (mounted) setState(() {});
+    } catch (e) {
+      print("Error initializing video player: $e");
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!_isCameraInitialized) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-
     return Scaffold(
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          CameraPreview(_cameraController!),
-          CustomPaint(
-            painter: PosePainter(
-              _poses,
-              _imageSize,
-              _cameraController!.description.sensorOrientation,
-              _cameraController!.value.deviceOrientation,
-              _cameras[_cameraIndex].lensDirection,
-            ),
+      body: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    switch (_screenState) {
+      case ScreenState.initializing:
+        return const Center(child: CircularProgressIndicator());
+      case ScreenState.recordCompleted:
+        return _buildPostRecordingControls();
+      default:
+        return _buildCameraPreview();
+    }
+  }
+
+  Widget _buildCameraPreview() {
+    if (_cameraController == null || !_cameraController!.value.isInitialized) {
+      return const Center(child: Text("カメラを初期化中..."));
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        CameraPreview(_cameraController!),
+        CustomPaint(
+          painter: PosePainter(
+            _poses,
+            _imageSize,
+            _cameraController!.description.sensorOrientation,
+            _cameraController!.value.deviceOrientation,
+            _cameras[_cameraIndex].lensDirection,
           ),
-          if (_recordingState != RecordingState.idle)
-            _buildCountdownOverlay(),
-          Positioned(
-            bottom: 40,
-            left: 0,
-            right: 0,
-            child: Center(child: _buildActionButton()),
+        ),
+        if (_screenState == ScreenState.countdownToRecord || _screenState == ScreenState.recording)
+          _buildCountdownOverlay(),
+        Positioned(
+          bottom: 40,
+          left: 0,
+          right: 0,
+          child: Center(child: _buildActionButton()),
+        ),
+        Positioned(
+          top: 40,
+          right: 20,
+          child: IconButton(
+            icon: const Icon(Icons.switch_camera, color: Colors.white),
+            onPressed: _switchCamera,
           ),
-          Positioned(
-            top: 40,
-            right: 20,
-            child: IconButton(
-              icon: const Icon(Icons.switch_camera, color: Colors.white),
-              onPressed: _switchCamera,
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
   Widget _buildActionButton() {
-    if (_recordingState == RecordingState.idle) {
+    if (_screenState == ScreenState.livePreview) {
       return ElevatedButton(
         onPressed: _startRecordingSequence,
-        child: const Text('録画開始'),
+        child: const Text('撮影開始'),
         style: ElevatedButton.styleFrom(
           shape: const CircleBorder(),
           padding: const EdgeInsets.all(24),
@@ -241,32 +320,85 @@ class _PoseDetectionScreenState extends State<PoseDetectionScreen> {
     return ValueListenableBuilder<int>(
       valueListenable: _videoRecorderService.countdown,
       builder: (context, countdownValue, child) {
-        final state = _videoRecorderService.state.value;
-        final String message =
-            state == RecordingState.waiting ? '録画開始まで' : '録画中';
+        final message = _screenState == ScreenState.countdownToRecord ? '録画開始まで' : '録画中 残り時間';
         return Container(
           color: Colors.black.withOpacity(0.5),
           child: Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  message,
-                  style: const TextStyle(color: Colors.white, fontSize: 24),
-                ),
+                Text(message, style: const TextStyle(color: Colors.white, fontSize: 24)),
                 Text(
                   '$countdownValue',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 48,
-                    fontWeight: FontWeight.bold,
-                  ),
+                  style: const TextStyle(color: Colors.white, fontSize: 48, fontWeight: FontWeight.bold),
                 ),
               ],
             ),
           ),
         );
       },
+    );
+  }
+
+  Widget _buildPostRecordingControls() {
+    return SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: Text("録画が完了しました", style: Theme.of(context).textTheme.headlineSmall),
+          ),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.all(8.0),
+              child: (_videoPlayerController != null && _videoPlayerController!.value.isInitialized)
+                  ? AspectRatio(
+                      aspectRatio: _videoPlayerController!.value.aspectRatio,
+                      child: VideoPlayer(_videoPlayerController!),
+                    )
+                  : const Center(child: CircularProgressIndicator()),
+            ),
+          ),
+          if (_videoPlayerController != null && _videoPlayerController!.value.isInitialized)
+            IconButton(
+              icon: Icon(_videoPlayerController!.value.isPlaying ? Icons.pause : Icons.play_arrow),
+              onPressed: () {
+                setState(() {
+                  _videoPlayerController!.value.isPlaying
+                      ? _videoPlayerController!.pause()
+                      : _videoPlayerController!.play();
+                });
+              },
+            ),
+          const SizedBox(height: 20),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              ElevatedButton.icon(
+                icon: const Icon(Icons.analytics),
+                label: const Text('分析'),
+                onPressed: () {
+                  if (_recordedVideoPath != null) {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) => PoseAnalysisScreen(videoPath: _recordedVideoPath!),
+                      ),
+                    ).then((_) => _resetToPreview());
+                  }
+                },
+              ),
+              ElevatedButton.icon(
+                icon: const Icon(Icons.replay),
+                label: const Text('再撮影'),
+                onPressed: _resetToPreview,
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+        ],
+      ),
     );
   }
 }

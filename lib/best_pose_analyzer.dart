@@ -56,10 +56,17 @@ class BestPoseAnalyzer {
     // 座標でソート
     allAnkles.sort((a, b) => compare(a.value, b.value));
 
-    // 上位/下位30件を抽出
-    final targetAnkles = selectHighest
-        ? allAnkles.sublist(max(0, allAnkles.length - 30))
-        : allAnkles.sublist(0, min(30, allAnkles.length));
+    // ★★★ 修正点: sublistをより安全なtake/skipに置き換える ★★★
+    const int sampleSize = 30;
+    final List<MapEntry<int, Point<double>>> targetAnkles;
+
+    if (selectHighest) {
+      // 末尾から最大30件取得
+      targetAnkles = allAnkles.skip(max(0, allAnkles.length - sampleSize)).toList();
+    } else {
+      // 先頭から最大30件取得
+      targetAnkles = allAnkles.take(sampleSize).toList();
+    }
 
     if (targetAnkles.isEmpty) return Uint8List(0);
 
@@ -80,7 +87,10 @@ class BestPoseAnalyzer {
       }
     }
 
-    return frameData[bestEntry!.key].imageBytes;
+    // bestEntryがnullでないことを保証する（targetAnklesが空でないため）
+    if (bestEntry == null) return Uint8List(0);
+
+    return frameData[bestEntry.key].imageBytes;
   }
 
   double _calculateMedian(List<double> numbers) {
@@ -90,6 +100,7 @@ class BestPoseAnalyzer {
     if (numbers.length % 2 == 1) {
       return numbers[middle];
     } else {
+      // リストが空でないことは上でチェック済みなので、middle-1は常に有効
       return (numbers[middle - 1] + numbers[middle]) / 2.0;
     }
   }

@@ -42,6 +42,9 @@ dependencies:
   google_generative_ai: ^0.2.2
   audioplayers: ^5.2.1
   ffmpeg_kit_flutter_new: ^3.0.1
+  video_player: ^2.10.0
+  flutter_riverpod: ^2.6.1
+  hooks_riverpod: ^2.6.1
 
 dev_dependencies:
   flutter_test:

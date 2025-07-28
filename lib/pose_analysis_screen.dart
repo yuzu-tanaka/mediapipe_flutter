@@ -11,8 +11,10 @@ import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import 'best_pose_analyzer.dart';
-import 'image_converter.dart';
 import 'inquiry_screen.dart';
+
+// ★★★ 修正点: 分析の状態を管理するenumを追加 ★★★
+enum AnalysisStatus { preparing, analyzing, done, failed }
 
 class PoseAnalysisScreen extends StatefulWidget {
   final String videoPath;
@@ -27,7 +29,8 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
   late VideoPlayerController _videoController;
   late PoseDetector _poseDetector;
 
-  bool _isAnalyzing = false;
+  // ★★★ 修正点: 状態管理変数をenumに変更 ★★★
+  AnalysisStatus _status = AnalysisStatus.preparing;
   double _analysisProgress = 0.0;
   List<Uint8List> _bestPoseImages = [];
 
@@ -38,16 +41,12 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
     _videoController = VideoPlayerController.file(File(widget.videoPath))
       ..initialize().then((_) {
         if (mounted) {
-          setState(() {});
+          _analyzeVideo();
         }
       });
 
     FFmpegKitConfig.enableStatisticsCallback((Statistics statistics) {
-      if (mounted) {
-        setState(() {
-          _analysisProgress = statistics.time / (_videoController.value.duration.inMilliseconds / 1000.0);
-        });
-      }
+      // FFmpegの進捗は現在使用しないが、将来のために残しておく
     });
   }
 
@@ -55,15 +54,15 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
   void dispose() {
     _videoController.dispose();
     _poseDetector.close();
-    FFmpegKitConfig.disableStatisticsCallback();
+    FFmpegKitConfig.enableStatisticsCallback(null);
     super.dispose();
   }
 
   Future<void> _analyzeVideo() async {
-    if (_isAnalyzing) return;
+    if (_status == AnalysisStatus.analyzing) return;
 
     setState(() {
-      _isAnalyzing = true;
+      _status = AnalysisStatus.analyzing; // 状態を「分析中」に更新
       _analysisProgress = 0.0;
       _bestPoseImages.clear();
     });
@@ -76,10 +75,11 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
     await framesDir.create();
 
     final frameData = <PoseFrameData>[];
+    int totalFrames = 0;
 
     try {
       final String outputPath = '${framesDir.path}/frame_%04d.png';
-      final String command = '-i ${widget.videoPath} -r 30 $outputPath';
+      final String command = '-i ${widget.videoPath} -r 10 $outputPath';
 
       final session = await FFmpegKit.execute(command);
       final returnCode = await session.getReturnCode();
@@ -89,26 +89,27 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
       }
 
       final frameFiles = framesDir.listSync().whereType<File>().toList();
-      frameFiles.sort((a, b) => a.path.compareTo(b.path)); // ファイル名でソート
+      frameFiles.sort((a, b) => a.path.compareTo(b.path));
 
-      final totalFrames = frameFiles.length;
+      totalFrames = frameFiles.length;
+      if (totalFrames == 0) {
+        throw Exception("No frames extracted from video.");
+      }
       int processedFrames = 0;
 
       for (final frameFile in frameFiles) {
+        final inputImage = InputImage.fromFilePath(frameFile.path);
         final imageBytes = await frameFile.readAsBytes();
-        final inputImage = await inputImageFromBytes(imageBytes);
 
-        if (inputImage != null) {
-          final poses = await _poseDetector.processImage(inputImage);
-          if (poses.isNotEmpty) {
-            frameData.add(PoseFrameData(imageBytes: imageBytes, pose: poses.first));
-          }
+        final poses = await _poseDetector.processImage(inputImage);
+        if (poses.isNotEmpty) {
+          frameData.add(PoseFrameData(imageBytes: imageBytes, pose: poses.first));
         }
 
         processedFrames++;
         if (mounted) {
           setState(() {
-            _analysisProgress = totalFrames > 0 ? processedFrames / totalFrames : 1.0;
+            _analysisProgress = (processedFrames / totalFrames).clamp(0.0, 1.0);
           });
         }
       }
@@ -122,22 +123,19 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
           results['bottom'] ?? Uint8List(0),
           results['left'] ?? Uint8List(0),
         ];
+        setState(() => _status = AnalysisStatus.done);
+      } else {
+        throw Exception("No poses detected in any frame.");
       }
-    } catch (e) {
+    } catch (e, s) {
       print("Error analyzing video: $e");
+      print("Stack trace: $s");
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('動画の分析中にエラーが発生しました。')),
-        );
+        setState(() => _status = AnalysisStatus.failed);
       }
     } finally {
       if (await framesDir.exists()) {
         await framesDir.delete(recursive: true);
-      }
-      if (mounted) {
-        setState(() {
-          _isAnalyzing = false;
-        });
       }
     }
   }
@@ -151,63 +149,55 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
   }
 
   Widget _buildBody() {
-    if (_isAnalyzing) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            CircularProgressIndicator(value: _analysisProgress),
-            const SizedBox(height: 20),
-            Text('分析中... ${(_analysisProgress * 100).toStringAsFixed(0)}%'),
-          ],
-        ),
-      );
+    switch (_status) {
+      case AnalysisStatus.preparing:
+        return const Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 20),
+              Text('分析の準備をしています...'),
+            ],
+          ),
+        );
+      case AnalysisStatus.analyzing:
+        return Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              CircularProgressIndicator(value: _analysisProgress),
+              const SizedBox(height: 20),
+              Text('分析中... ${(_analysisProgress * 100).toStringAsFixed(0)}%'),
+            ],
+          ),
+        );
+      case AnalysisStatus.done:
+        if (_bestPoseImages.isNotEmpty && _bestPoseImages.any((img) => img.isNotEmpty)) {
+          return _buildResultsView();
+        }
+        // 結果が空の場合は失敗とみなす
+        return _buildFallbackView();
+      case AnalysisStatus.failed:
+        return _buildFallbackView();
     }
-
-    if (_bestPoseImages.isNotEmpty) {
-      return _buildResultsView();
-    }
-
-    return _buildVideoView();
   }
 
-  Widget _buildVideoView() {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        if (_videoController.value.isInitialized)
-          AspectRatio(
-            aspectRatio: _videoController.value.aspectRatio,
-            child: VideoPlayer(_videoController),
+  Widget _buildFallbackView() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(Icons.error_outline, color: Colors.red, size: 60),
+          const SizedBox(height: 20),
+          const Text('分析に失敗しました。'),
+          const SizedBox(height: 20),
+          ElevatedButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('再撮影に戻る'),
           )
-        else
-          const Padding(
-            padding: EdgeInsets.all(16.0),
-            child: Center(child: CircularProgressIndicator()),
-          ),
-        const SizedBox(height: 20),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            IconButton(
-              icon: Icon(_videoController.value.isPlaying ? Icons.pause : Icons.play_arrow),
-              onPressed: () {
-                setState(() {
-                  _videoController.value.isPlaying
-                      ? _videoController.pause()
-                      : _videoController.play();
-                });
-              },
-            ),
-            IconButton(
-              icon: const Icon(Icons.replay),
-              onPressed: () => _videoController.seekTo(Duration.zero),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        ElevatedButton(onPressed: _analyzeVideo, child: const Text('この動画を分析する')),
-      ],
+        ],
+      ),
     );
   }
 
