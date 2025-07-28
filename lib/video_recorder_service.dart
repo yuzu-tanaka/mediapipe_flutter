@@ -18,7 +18,8 @@ enum RecordingState {
 class VideoRecorderService {
   final CameraController _cameraController;
   final VoidCallback onRecordingStart;
-  final VoidCallback onRecordingComplete;
+  // 録画完了時にファイルパスを渡すように変更
+  final void Function(String? videoPath) onRecordingComplete;
 
   // UIに状態を通知するためのValueNotifier
   final ValueNotifier<RecordingState> state = ValueNotifier(
@@ -42,16 +43,13 @@ class VideoRecorderService {
   // 音声再生用のヘルパーメソッド
   Future<void> _playSound(String soundAsset) async {
     try {
-      // 以前の再生が完了するのを待たずに新しい音を再生するため、
-      // playメソッドの前にstopを呼び出すか、新しいPlayerインスタンスを作成します。
-      // ここではシンプルにplayを呼び出します。
       await _audioPlayer.play(AssetSource(soundAsset));
     } catch (e) {
       print("Error playing sound: $e");
     }
   }
 
-  /// 録画シーケンスを開始する（30秒待機 -> 30秒録画）
+  /// 録画シーケンスを開始する（30秒待機 -> 10秒録画）
   Future<void> startRecordingSequence() async {
     if (state.value != RecordingState.idle) return;
 
@@ -86,12 +84,12 @@ class VideoRecorderService {
         state.value = RecordingState.recording;
         _playSound('sounds/start.mp3'); // 録画開始音
 
-        // 3. 30秒後に録画を停止
-        _recordTimer = Timer(const Duration(seconds: 30), stopRecording);
+        // 3. 10秒後に録画を停止
+        _recordTimer = Timer(const Duration(seconds: 10), stopRecording);
       } catch (e) {
         print("Error starting video recording: $e");
         _resetState();
-        onRecordingComplete(); // エラー時も完了を通知
+        onRecordingComplete(null); // エラー時はnullを渡す
       }
     });
   }
@@ -100,6 +98,7 @@ class VideoRecorderService {
   Future<void> stopRecording() async {
     if (state.value != RecordingState.recording) return;
 
+    String? savedPath;
     try {
       _playSound('sounds/stop.mp3'); // 録画停止音
       final file = await _cameraController.stopVideoRecording();
@@ -110,6 +109,7 @@ class VideoRecorderService {
 
       // ファイルをリネーム
       final renamedFile = await File(oldPath).rename(newPath);
+      savedPath = renamedFile.path;
 
       // 現在の日時を取得し、指定されたフォーマットに変換
       final String timestamp = DateFormat(
@@ -119,7 +119,7 @@ class VideoRecorderService {
 
       // ギャラリーに保存
       await ImageGallerySaverPlus.saveFile(
-        renamedFile.path, // リネーム後のパスを使用
+        savedPath, // リネーム後のパスを使用
         name: fileName,
         isReturnPathOfIOS: true,
       );
@@ -128,7 +128,7 @@ class VideoRecorderService {
       print("Error stopping or saving video: $e");
     } finally {
       _resetState();
-      onRecordingComplete(); // 録画完了を通知
+      onRecordingComplete(savedPath); // 録画完了を通知（成功時はパス、失敗時はnull）
     }
   }
 

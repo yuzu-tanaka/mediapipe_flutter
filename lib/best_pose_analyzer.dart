@@ -1,12 +1,18 @@
 import 'dart:math';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
-import 'pose_detection_screen.dart'; // PoseFrameDataのため
+
+// 収集したフレームのデータを保持するクラス
+class PoseFrameData {
+  final Uint8List imageBytes;
+  final Pose pose;
+  PoseFrameData({required this.imageBytes, required this.pose});
+}
 
 class BestPoseAnalyzer {
   final List<PoseFrameData> frameData;
-
   BestPoseAnalyzer(this.frameData);
 
   Map<String, Uint8List> analyze() {

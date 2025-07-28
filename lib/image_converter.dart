@@ -1,7 +1,36 @@
+import 'dart:async';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
+
+// バイトデータからInputImageを作成する
+Future<InputImage?> inputImageFromBytes(Uint8List bytes) async {
+  final completer = Completer<ui.Image>();
+  ui.decodeImageFromList(bytes, (ui.Image img) {
+    return completer.complete(img);
+  });
+
+  final image = await completer.future;
+  final imageWidth = image.width.toDouble();
+  final imageHeight = image.height.toDouble();
+
+  final imageByteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+  if (imageByteData == null) return null;
+
+  return InputImage.fromBytes(
+    bytes: imageByteData.buffer.asUint8List(),
+    metadata: InputImageMetadata(
+      size: Size(imageWidth, imageHeight),
+      rotation: InputImageRotation.rotation0deg,
+      format: InputImageFormat.rgba8888,
+      bytesPerRow: image.width * 4,
+    ),
+  );
+}
 
 int _deviceOrientationToDegrees(DeviceOrientation orientation) {
   switch (orientation) {
