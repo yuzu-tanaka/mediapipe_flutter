@@ -1,20 +1,29 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit_config.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
-import 'package:ffmpeg_kit_flutter_new/statistics.dart';
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
+import 'package:image_gallery_saver_plus/image_gallery_saver_plus.dart';
+import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import 'best_pose_analyzer.dart';
 import 'inquiry_screen.dart';
 
-// ★★★ 修正点: 分析の状態を管理するenumを追加 ★★★
-enum AnalysisStatus { preparing, analyzing, done, failed }
+// ★★★ 修正点: 状態をより細かく管理 ★★★
+enum AnalysisStatus {
+  preparing,
+  splittingFrames, // フレーム分割中
+  analyzing,       // ポーズ分析中
+  creatingVideo,   // 動画作成中
+  done,
+  failed
+}
 
 class PoseAnalysisScreen extends StatefulWidget {
   final String videoPath;
@@ -29,8 +38,8 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
   late VideoPlayerController _videoController;
   late PoseDetector _poseDetector;
 
-  // ★★★ 修正点: 状態管理変数をenumに変更 ★★★
   AnalysisStatus _status = AnalysisStatus.preparing;
+  String _statusMessage = '分析の準備をしています...';
   double _analysisProgress = 0.0;
   List<Uint8List> _bestPoseImages = [];
 
@@ -44,85 +53,143 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
           _analyzeVideo();
         }
       });
-
-    FFmpegKitConfig.enableStatisticsCallback((Statistics statistics) {
-      // FFmpegの進捗は現在使用しないが、将来のために残しておく
-    });
   }
 
   @override
   void dispose() {
     _videoController.dispose();
     _poseDetector.close();
-    FFmpegKitConfig.enableStatisticsCallback(null);
     super.dispose();
   }
 
-  Future<void> _analyzeVideo() async {
-    if (_status == AnalysisStatus.analyzing) return;
+  Future<void> _savePoseImage(String inputPath, String outputPath, Pose pose, ui.Image image) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    final paint = Paint()
+      ..color = Colors.red
+      ..strokeWidth = image.width / 150
+      ..style = PaintingStyle.stroke;
+    final circlePaint = Paint()..color = Colors.red;
 
-    setState(() {
-      _status = AnalysisStatus.analyzing; // 状態を「分析中」に更新
-      _analysisProgress = 0.0;
-      _bestPoseImages.clear();
-    });
+    canvas.drawImage(image, Offset.zero, Paint());
+
+    void drawLine(PoseLandmarkType type1, PoseLandmarkType type2) {
+      final landmark1 = pose.landmarks[type1];
+      final landmark2 = pose.landmarks[type2];
+      if (landmark1 != null && landmark2 != null) {
+        canvas.drawLine(Offset(landmark1.x, landmark1.y), Offset(landmark2.x, landmark2.y), paint);
+      }
+    }
+
+    for (final landmark in pose.landmarks.values) {
+      canvas.drawCircle(Offset(landmark.x, landmark.y), image.width / 300, circlePaint);
+    }
+
+    drawLine(PoseLandmarkType.leftShoulder, PoseLandmarkType.rightShoulder);
+    drawLine(PoseLandmarkType.leftHip, PoseLandmarkType.rightHip);
+    drawLine(PoseLandmarkType.leftShoulder, PoseLandmarkType.leftHip);
+    drawLine(PoseLandmarkType.rightShoulder, PoseLandmarkType.rightHip);
+    drawLine(PoseLandmarkType.leftShoulder, PoseLandmarkType.leftElbow);
+    drawLine(PoseLandmarkType.leftElbow, PoseLandmarkType.leftWrist);
+    drawLine(PoseLandmarkType.rightShoulder, PoseLandmarkType.rightElbow);
+    drawLine(PoseLandmarkType.rightElbow, PoseLandmarkType.rightWrist);
+    drawLine(PoseLandmarkType.leftHip, PoseLandmarkType.leftKnee);
+    drawLine(PoseLandmarkType.leftKnee, PoseLandmarkType.leftAnkle);
+    drawLine(PoseLandmarkType.rightHip, PoseLandmarkType.rightKnee);
+    drawLine(PoseLandmarkType.rightKnee, PoseLandmarkType.rightAnkle);
+
+    final picture = recorder.endRecording();
+    final renderedImage = await picture.toImage(image.width, image.height);
+    final byteData = await renderedImage.toByteData(format: ui.ImageByteFormat.png);
+
+    if (byteData != null) {
+      await File(outputPath).writeAsBytes(byteData.buffer.asUint8List());
+    }
+  }
+
+  Future<void> _analyzeVideo() async {
+    if (_status != AnalysisStatus.preparing) return;
 
     final tempDir = await getTemporaryDirectory();
     final framesDir = Directory('${tempDir.path}/frames');
-    if (await framesDir.exists()) {
-      await framesDir.delete(recursive: true);
-    }
-    await framesDir.create();
-
-    final frameData = <PoseFrameData>[];
-    int totalFrames = 0;
+    final annotatedFramesDir = Directory('${tempDir.path}/annotated_frames');
 
     try {
-      final String outputPath = '${framesDir.path}/frame_%04d.png';
-      final String command = '-i ${widget.videoPath} -r 10 $outputPath';
+      if (await framesDir.exists()) await framesDir.delete(recursive: true);
+      if (await annotatedFramesDir.exists()) await annotatedFramesDir.delete(recursive: true);
+      await framesDir.create();
+      await annotatedFramesDir.create();
 
+      // 1. フレーム分割
+      setState(() {
+        _status = AnalysisStatus.splittingFrames;
+        _statusMessage = 'ステップ1/3: フレームを分割中...';
+      });
+      const frameRate = 10;
+      final String outputPath = '${framesDir.path}/frame_%04d.png';
+      final String command = '-i ${widget.videoPath} -r $frameRate $outputPath';
       final session = await FFmpegKit.execute(command);
       final returnCode = await session.getReturnCode();
+      if (!ReturnCode.isSuccess(returnCode)) throw Exception("FFmpeg (frame splitting) failed");
 
-      if (!ReturnCode.isSuccess(returnCode)) {
-        throw Exception("FFmpeg process failed with return code $returnCode");
-      }
+      final frameFiles = framesDir.listSync().whereType<File>().toList()..sort((a, b) => a.path.compareTo(b.path));
+      if (frameFiles.isEmpty) throw Exception("No frames extracted");
 
-      final frameFiles = framesDir.listSync().whereType<File>().toList();
-      frameFiles.sort((a, b) => a.path.compareTo(b.path));
-
-      totalFrames = frameFiles.length;
-      if (totalFrames == 0) {
-        throw Exception("No frames extracted from video.");
-      }
-      int processedFrames = 0;
-
-      for (final frameFile in frameFiles) {
+      // 2. ポーズ推定と描画
+      setState(() {
+        _status = AnalysisStatus.analyzing;
+        _statusMessage = 'ステップ2/3: ポーズを分析・描画中...';
+        _analysisProgress = 0.0;
+      });
+      final frameData = <PoseFrameData>[];
+      for (int i = 0; i < frameFiles.length; i++) {
+        final frameFile = frameFiles[i];
         final inputImage = InputImage.fromFilePath(frameFile.path);
-        final imageBytes = await frameFile.readAsBytes();
-
         final poses = await _poseDetector.processImage(inputImage);
+
+        final imageBytes = await frameFile.readAsBytes();
         if (poses.isNotEmpty) {
           frameData.add(PoseFrameData(imageBytes: imageBytes, pose: poses.first));
+          final codec = await ui.instantiateImageCodec(imageBytes);
+          final frameInfo = await codec.getNextFrame();
+          await _savePoseImage(
+            frameFile.path,
+            '${annotatedFramesDir.path}/frame_${i.toString().padLeft(4, '0')}.png',
+            poses.first,
+            frameInfo.image,
+          );
+        } else {
+          await frameFile.copy('${annotatedFramesDir.path}/frame_${i.toString().padLeft(4, '0')}.png');
         }
 
-        processedFrames++;
         if (mounted) {
-          setState(() {
-            _analysisProgress = (processedFrames / totalFrames).clamp(0.0, 1.0);
-          });
+          setState(() => _analysisProgress = (i + 1) / frameFiles.length);
         }
       }
 
+      // 3. 動画の再結合と保存
+      setState(() {
+        _status = AnalysisStatus.creatingVideo;
+        _statusMessage = 'ステップ3/3: 分析結果ビデオを作成中...';
+      });
+
+      final String timestamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final String annotatedVideoPath = '${tempDir.path}/annotated_video_$timestamp.mp4';
+      final String ffmpegCommand =
+          '-r $frameRate -i ${annotatedFramesDir.path}/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -y $annotatedVideoPath';
+      final videoSession = await FFmpegKit.execute(ffmpegCommand);
+      final videoReturnCode = await videoSession.getReturnCode();
+
+      if (ReturnCode.isSuccess(videoReturnCode)) {
+        await ImageGallerySaverPlus.saveFile(annotatedVideoPath, name: 'analyzed_video_$timestamp.mp4');
+      } else {
+        throw Exception("FFmpeg (video creation) failed");
+      }
+
+      // 4. ベストポーズ分析
       if (frameData.isNotEmpty) {
         final analyzer = BestPoseAnalyzer(frameData);
-        final results = analyzer.analyze();
-        _bestPoseImages = [
-          results['top'] ?? Uint8List(0),
-          results['right'] ?? Uint8List(0),
-          results['bottom'] ?? Uint8List(0),
-          results['left'] ?? Uint8List(0),
-        ];
+        _bestPoseImages = analyzer.analyze().values.toList();
         setState(() => _status = AnalysisStatus.done);
       } else {
         throw Exception("No poses detected in any frame.");
@@ -130,13 +197,10 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
     } catch (e, s) {
       print("Error analyzing video: $e");
       print("Stack trace: $s");
-      if (mounted) {
-        setState(() => _status = AnalysisStatus.failed);
-      }
+      if (mounted) setState(() => _status = AnalysisStatus.failed);
     } finally {
-      if (await framesDir.exists()) {
-        await framesDir.delete(recursive: true);
-      }
+      if (await framesDir.exists()) await framesDir.delete(recursive: true);
+      if (await annotatedFramesDir.exists()) await annotatedFramesDir.delete(recursive: true);
     }
   }
 
@@ -151,13 +215,15 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
   Widget _buildBody() {
     switch (_status) {
       case AnalysisStatus.preparing:
-        return const Center(
+      case AnalysisStatus.splittingFrames:
+      case AnalysisStatus.creatingVideo:
+        return Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              CircularProgressIndicator(),
-              SizedBox(height: 20),
-              Text('分析の準備をしています...'),
+              const CircularProgressIndicator(), // 不確定なプログレスバー
+              const SizedBox(height: 20),
+              Text(_statusMessage),
             ],
           ),
         );
@@ -166,18 +232,15 @@ class _PoseAnalysisScreenState extends State<PoseAnalysisScreen> {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              CircularProgressIndicator(value: _analysisProgress),
+              CircularProgressIndicator(value: _analysisProgress), // 確定的なプログレスバー
               const SizedBox(height: 20),
-              Text('分析中... ${(_analysisProgress * 100).toStringAsFixed(0)}%'),
+              Text(_statusMessage),
+              Text('${(_analysisProgress * 100).toStringAsFixed(0)}%'),
             ],
           ),
         );
       case AnalysisStatus.done:
-        if (_bestPoseImages.isNotEmpty && _bestPoseImages.any((img) => img.isNotEmpty)) {
-          return _buildResultsView();
-        }
-        // 結果が空の場合は失敗とみなす
-        return _buildFallbackView();
+        return _buildResultsView();
       case AnalysisStatus.failed:
         return _buildFallbackView();
     }
